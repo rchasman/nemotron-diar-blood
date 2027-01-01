@@ -16,7 +16,7 @@ priv fn rotate(x: [f32], rope: [(f32, f32)], h: u64, n: u64) -> Vec<f32> {
     for t in 0..n {
         for i in 0..32 {
             let (s, c) = rope[t*32+i]
-            let j = t*512+h*64+i
+            let j = t*1536+h*64+i
             dst[t*64+i] = x[j]*c - x[j+32]*s
             dst[t*64+i+32] = x[j+32]*c + x[j]*s
         }
@@ -24,12 +24,10 @@ priv fn rotate(x: [f32], rope: [(f32, f32)], h: u64, n: u64) -> Vec<f32> {
     dst
 }
 
-priv fn attend(h: u64, q: [f32], k: [f32], v: [f32], rope: [(f32, f32)], valid: u64, mut dst: [f32]) {
-    let n = q.len()/512
-    let queries = rotate(q, rope, h, n)
-    let keys = rotate(k, rope, h, valid)
-    let values = Vec.filled<f32>(valid*64, 0.0)
-    for t in 0..valid { for j in 0..64 { values[j*valid+t] = v[t*512+h*64+j] } }
+priv struct Head { queries: Vec<f32>, keys: Vec<f32>, values: Vec<f32> }
+
+priv fn attend(queries: [f32], keys: [f32], values: [f32], valid: u64, mut dst: [f32]) {
+    let n = queries.len()/64
     // Four queries at a time keep the softmax tile hot. No padded keys.
     let scores = Vec.filled<f32>(valid*4, 0.0)
     for block in 0..(n+3)/4 {
@@ -38,29 +36,65 @@ priv fn attend(h: u64, q: [f32], k: [f32], v: [f32], rope: [(f32, f32)], valid: 
         rows(queries[first*64..n*64], keys, 64, valid, mut scores[0..count*valid])
         for r in 0..count {
             let a = r*valid
-            let peak = std.f32.NEG_INFINITY
-            for i in a..a+valid { peak = peak.max(scores[i]) }
-            let sum = 0.0f32
-            for i in a..a+valid {
+            let end = a+valid-valid%4
+            let peak4 = splat(std.f32.NEG_INFINITY)
+            let j = a
+            while j < end {
+                peak4 = std.simd.f32x4.max(peak4, std.simd.f32x4.load_slice(scores, j))
+                j = j + 4
+            }
+            let peak = std.simd.f32x4.reduce_max(peak4)
+            for i in end..a+valid { peak = peak.max(scores[i]) }
+            let sum4 = splat(0.0)
+            j = a
+            while j < end {
+                let score4 = std.simd.f32x4.load_slice(scores, j)
+                let d = std.simd.f32x4.sub(score4, splat(peak))
+                let e = exp4(std.simd.f32x4.mul(d, splat(0.125)))
+                std.simd.f32x4.store_slice(e, mut scores, j)
+                sum4 = std.simd.f32x4.add(sum4, e)
+                j = j + 4
+            }
+            let sum = std.simd.f32x4.reduce_add(sum4)
+            for i in end..a+valid {
                 scores[i] = ((scores[i]-peak)*0.125).exp()
                 sum = sum + scores[i]
             }
-            for i in a..a+valid { scores[i] = scores[i] / sum }
+            j = a
+            while j < end {
+                let v = std.simd.f32x4.load_slice(scores, j)
+                std.simd.f32x4.store_slice(std.simd.f32x4.div(v, splat(sum)), mut scores, j)
+                j = j + 4
+            }
+            for i in end..a+valid { scores[i] = scores[i] / sum }
         }
         rows(scores, values, valid, 64, mut dst[first*64..(first+count)*64])
     }
 }
 
-priv fn attention(q: [f32], k: [f32], v: [f32], rope: [(f32, f32)], valid: u64) -> Vec<f32> needs { std.tasks.Tasks } {
-    let n = q.len()/512
-    let heads = Vec.filled<f32>(q.len(), 0.0)
-    std.tasks.par_for_chunks_mut(mut heads, n*64) { h, mut dst =>
-        attend(h, q, k, v, rope, valid, mut dst)
+priv fn attention(qkv: [f32], rope: [(f32, f32)], valid: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = qkv.len()/1536
+    let packed = Vec.filled<Head>(8, Head { queries: [], keys: [], values: [] })
+    std.tasks.par_for_chunks_mut(mut packed, 1) { h, mut part =>
+        let queries = rotate(qkv, rope, h, n)
+        let keys = rotate(qkv, rope, h+8, valid)
+        let values = Vec.filled<f32>(valid*64, 0.0)
+        for t in 0..valid { for j in 0..64 { values[j*valid+t] = qkv[t*1536+1024+h*64+j] } }
+        part[0] = Head { queries, keys, values }
     }
-    let out = Vec.filled<f32>(q.len(), 0.0)
+    // Pad the head stride, not the keys. Blocks never straddle two heads.
+    let blocks = (n+63)/64
+    let heads = Vec.filled<f32>(8*blocks*64*64, 0.0)
+    std.tasks.par_for_chunks_mut(mut heads, 64*64) { i, mut dst =>
+        let h = i/blocks
+        let first = (i%blocks)*64
+        let end = std.num.min(first+64, n)
+        attend(packed[h].queries[first*64..end*64], packed[h].keys, packed[h].values, valid, mut dst[0..(end-first)*64])
+    }
+    let out = Vec.filled<f32>(n*512, 0.0)
     for t in 0..n {
         for h in 0..8 {
-            let src = (h*n+t)*64
+            let src = (h*blocks*64+t)*64
             let dst = t*512+h*64
             let _ = std.slice.copy_from(mut out[dst..dst+64], heads[src..src+64])
         }

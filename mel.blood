@@ -44,9 +44,11 @@ priv fn hz(i: u64) -> f64 {
     if m < 15.0 { m * 200.0 / 3.0 } else { 1000.0 * ((m - 15.0) * step).exp() }
 }
 
-priv fn mel(samples: [f32]) -> Vec<f32> {
-    let valid = samples.len() / 160
-    let features = Vec.filled<f32>((valid + 1) * 128, 0.0)
+// prefix is zero only at the start of the recording. Later windows keep
+// 200 samples of left context plus the preceding pre-emphasis sample.
+priv fn mel(samples: [f32], prefix: u64, valid: u64, final: bool) -> Vec<f32> {
+    let rows = if final { valid + 1 } else { valid }
+    let features = Vec.filled<f32>(rows * 128, 0.0)
     let bank = Vec.new<Vec<(u64, f32)>>()
     for i in 0..128 {
         let (l, c, r) = (hz(i), hz(i+1), hz(i+2))
@@ -68,7 +70,7 @@ priv fn mel(samples: [f32]) -> Vec<f32> {
     for t in 0..valid {
         for i in 0..512 { re[i] = 0.0; im[i] = 0.0 }
         for i in 0..400 {
-            let at = t * 160 + i
+            let at = prefix + t * 160 + i
             if at >= 200 && at - 200 < samples.len() {
                 let j = at - 200
                 let prev = if j == 0 { 0.0f32 } else { samples[j - 1] }

@@ -53,7 +53,7 @@ test "FFT resolves a quarter-rate tone and silent mel has a padded row" {
     re[1] = 1.0
     fft(mut re, mut im, twiddles())
     assert (re[64] - 0.70710678).abs() < 0.00001 && (im[64] + 0.70710678).abs() < 0.00001
-    let features = mel(Vec.filled<f32>(160, 0.0))
+    let features = mel(Vec.filled<f32>(160, 0.0), 0, 1, true)
     assert features.len() == 256 && (features[0] + 16.635532).abs() < 0.00001 && features[128] == 0.0
 }
 
@@ -65,8 +65,9 @@ test "non-finite activations cannot disappear in ReLU" {
 }
 
 test "GELU uses the Gaussian CDF on shoulder and tail" {
-    assert (gelu(1.0) - 0.84134475).abs() < 0.000001
-    assert (gelu(-2.0) + 0.04550026).abs() < 0.000001
+    let y = gelu4(std.simd.f32x4.from_array([1.0, -2.0, 0.0, 10.0]))
+    assert (std.simd.f32x4.lane(y, 0) - 0.84134475).abs() < 0.000001
+    assert (std.simd.f32x4.lane(y, 1) + 0.04550026).abs() < 0.000001
 }
 
 test "cache restores slot order, duplicate frames and silence sentinels" {
@@ -81,10 +82,10 @@ test "cache restores slot order, duplicate frames and silence sentinels" {
 
 test "masked keys do not affect padded queries" {
     provide { std.tasks.PoolTasks } {
-        let q = Vec.filled<f32>(1024, 0.0)
-        let v = Vec.filled<f32>(1024, 3.0)
-        v[512] = 7.0
-        let out = attention(q, q, v, angles(2), 1)
+        let qkv = Vec.filled<f32>(3072, 0.0)
+        for i in 1024..1536 { qkv[i] = 3.0 }
+        qkv[2560] = 7.0
+        let out = attention(qkv, angles(2), 1)
         assert out[0] == 3.0 && out[512] == 3.0 && out[1023] == 3.0
     }
 }

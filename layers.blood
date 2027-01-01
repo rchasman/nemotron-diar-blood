@@ -2,13 +2,15 @@ namespace diar
 
 priv fn affine(m: Model, name: str, x: [f32], w: [f32], k: u64, n: u64, bias: bool) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
     let y = gemm(x, w, k, n)
-    if bias {
-        let b = floats(m, "${name}.bias", [n])?
-        for row in 0..y.len()/n {
-            for j in 0..n { y[row*n+j] = y[row*n+j] + b[j] }
-        }
-    }
+    if bias { add_bias(m, name, n, mut y)? }
     y
+}
+
+priv fn add_bias(m: Model, name: str, n: u64, mut y: [f32]) fails { Invalid } {
+    let b = floats(m, "${name}.bias", [n])?
+    for row in 0..y.len()/n {
+        for j in 0..n { y[row*n+j] = y[row*n+j] + b[j] }
+    }
 }
 
 priv fn linear(m: Model, name: str, x: [f32], k: u64, n: u64, bias: bool) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
@@ -16,45 +18,61 @@ priv fn linear(m: Model, name: str, x: [f32], k: u64, n: u64, bias: bool) -> Vec
     affine(m, name, x, w, k, n, bias)?
 }
 
-priv fn quant(m: Model, name: str, x: [f32], k: u64, n: u64, bias: bool, mut scratch: [f32]) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+priv fn dequant(m: Model, name: str, k: u64, n: u64, mut scratch: [f32]) needs { std.tasks.Tasks } fails { Invalid } {
     let t = tensor(m, "${name}.weight")?
     let bytes = m.bytes[t.start..t.end]
     if t.dtype == "|i1" && t.shape == [n, k] {
         let scales = floats(m, "${name}.scale", [n])?
-        for row in 0..n {
-            let s = scales[row]
-            for j in row*k..(row+1)*k {
-                let q = bytes[j].to_f32()
-                scratch[j] = (if q < 128.0 { q } else { q - 256.0 }) * s
+        std.tasks.par_for_chunks_mut(mut scratch, k*8) { block, mut part =>
+            for row in 0..part.len()/k {
+                let s = scales[block*8+row]
+                for j in row*k..(row+1)*k {
+                    let q = bytes[block*8*k+j].to_f32()
+                    part[j] = (if q < 128.0 { q } else { q - 256.0 }) * s
+                }
             }
         }
     } else if t.dtype == "|u1" && t.shape == [n, k/2] {
         let scales = floats(m, "${name}.scale", [n, k/32])?
-        for i in 0..scales.len() {
-            unpack(bytes[i*16..i*16+16], scales[i], mut scratch[i*32..i*32+32])
+        std.tasks.par_for_chunks_mut(mut scratch, k*8) { block, mut part =>
+            for j in 0..part.len()/32 {
+                let i = block*8*k/32 + j
+                unpack(bytes[i*16..i*16+16], scales[i], mut part[j*32..j*32+32])
+            }
         }
     } else { fail Invalid { reason: "invalid quantized $name" } }
-    affine(m, name, x, scratch[0..n*k], k, n, bias)?
 }
 
-priv fn norm(m: Model, name: str, x: [f32]) -> Vec<f32> fails { Invalid } {
+priv fn quant(m: Model, name: str, x: [f32], k: u64, n: u64, bias: bool, mut scratch: [f32], mut y: [f32]) needs { std.tasks.Tasks } fails { Invalid } {
+    dequant(m, name, k, n, mut scratch[0..n*k])?
+    gemm_into(x, scratch[0..n*k], k, n, mut y)
+    if bias { add_bias(m, name, n, mut y)? }
+}
+
+priv fn norm(m: Model, name: str, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    let y = Vec.filled<f32>(x.len(), 0.0)
+    norm_into(m, name, x, mut y)?
+    y
+}
+
+priv fn norm_into(m: Model, name: str, x: [f32], mut y: [f32]) needs { std.tasks.Tasks } fails { Invalid } {
     let scale = floats(m, "${name}.weight", [512])?
     let bias = floats(m, "${name}.bias", [512])?
-    let y = Vec.filled<f32>(x.len(), 0.0)
-    for r in 0..x.len()/512 {
-        let base = r*512
-        let sum = 0.0f64
-        for j in base..base+512 { sum = sum + x[j].to_f64() }
-        let mean = sum / 512.0
-        let sq = 0.0f64
-        for j in base..base+512 {
-            let d = x[j].to_f64() - mean
-            sq = sq + d*d
+    std.tasks.par_for_chunks_mut(mut y, 512*8) { block, mut part =>
+        for r in 0..part.len()/512 {
+            let base = (block*8+r)*512
+            let sum = 0.0f64
+            for j in base..base+512 { sum = sum + x[j].to_f64() }
+            let mean = sum / 512.0
+            let sq = 0.0f64
+            for j in base..base+512 {
+                let d = x[j].to_f64() - mean
+                sq = sq + d*d
+            }
+            let inv = (1.0 / (sq/512.0 + 0.00001).sqrt()).to_f32()
+            for j in 0..512 { part[r*512+j] = (x[base+j] - mean.to_f32()) * inv * scale[j] + bias[j] }
         }
-        let inv = (1.0 / (sq/512.0 + 0.00001).sqrt()).to_f32()
-        for j in 0..512 { y[base+j] = (x[base+j] - mean.to_f32()) * inv * scale[j] + bias[j] }
     }
-    y
 }
 
 priv fn relu(mut x: [f32]) fails { Invalid } {
@@ -90,26 +108,16 @@ priv fn head(m: Model, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } fails { I
     probs
 }
 
-// Cephes erf near zero, complemented rational form in the tails.
-priv fn poly(x: f64, coefficients: [f64]) -> f64 {
-    let result = 0.0f64
-    for c in coefficients { result = result * x + c }
-    result
-}
-
-priv fn gelu(x: f32) -> f32 {
-    let z = x.to_f64().abs() * 0.7071067811865476
-    let erf = if z < 1.0 {
-        let t = z*z
-        let p = poly(t, [9.604973739870516, 90.02601972038427, 2232.005345946843, 7003.325141128051, 55592.30130103949])
-        let q = poly(t, [1.0, 33.56171416475031, 521.3579497801527, 4594.323829709801, 22629.000061389095, 49267.39426086359])
-        z * p / q
-    } else if z > 6.0 { 1.0 } else {
-        let p = poly(z, [2.461969814735305e-10, 0.5641895648310689, 7.463210564422699, 48.63719709856814, 196.5208329560771,
-                         526.4451949954773, 934.5285271719576, 1027.5518868951572, 557.5353353693993])
-        let q = poly(z, [1.0, 13.228195115474499, 86.70721408859897, 354.9377788878199, 975.7085017432055,
-                         1823.9091668790973, 2246.3376081871097, 1656.6630919416135, 557.5353408177277])
-        1.0 - (-z*z).exp() * p / q
-    }
-    0.5 * x * (1.0 + erf.to_f32().copysign(x))
+// Abramowitz and Stegun 7.1.26, evaluated four lanes at a time.
+priv fn gelu4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.abs(x)
+    let z = std.simd.f32x4.mul(a, splat(0.7071067811865476))
+    let t = std.simd.f32x4.div(splat(1.0), madd(z, splat(0.3275911), 1.0))
+    let p = madd(t, splat(1.061405429), -1.453152027)
+    p = madd(t, p, 1.421413741)
+    p = madd(t, p, -0.284496736)
+    p = madd(t, p, 0.254829592)
+    let e = exp4(std.simd.f32x4.neg(std.simd.f32x4.mul(z, z)))
+    let erf = std.simd.f32x4.sub(splat(1.0), std.simd.f32x4.mul(std.simd.f32x4.mul(t, p), e))
+    std.simd.f32x4.mul(splat(0.5), std.simd.f32x4.fma(a, erf, x))
 }

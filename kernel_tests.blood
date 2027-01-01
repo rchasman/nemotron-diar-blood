@@ -1,0 +1,32 @@
+namespace diar
+
+test "SIMD tail rows have the same reduction order as full tiles" {
+    provide { std.tasks.PoolTasks } {
+        let x = Vec.filled<f32>(4*9, 0.0)
+        let w = Vec.filled<f32>(5*9, 1.0)
+        for r in 0..4 {
+            x[r*9] = 100000000.0
+            x[r*9+1] = (r+1).to_f32()
+            x[r*9+4] = -100000000.0
+            x[r*9+8] = 0.25
+        }
+        let full = gemm(x, w, 9, 5)
+        for count in 1..4 {
+            let actual = gemm(x[0..count*9], w, 9, 5)
+            for i in 0..actual.len() { assert actual[i].to_bits() == full[i].to_bits() }
+        }
+    }
+}
+
+test "vector exp preserves softmax tails and the unit peak" {
+    for i in 0..350 {
+        let base = -i.to_f32()*0.25
+        let x = std.simd.f32x4.from_array([base, base-0.0625, base-0.125, base-0.1875])
+        let y = exp4(x)
+        for j in 0..4 {
+            let expected = std.simd.f32x4.lane(x, j).exp()
+            let actual = std.simd.f32x4.lane(y, j)
+            assert (actual-expected).abs() <= expected*0.000001 + 1.0e-37
+        }
+    }
+}

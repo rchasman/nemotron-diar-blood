@@ -1,0 +1,34 @@
+namespace diar
+
+@inline(always)
+priv fn splat(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+
+@inline(always)
+priv fn madd(a: simd<f32, 4>, b: simd<f32, 4>, c: f32) -> simd<f32, 4> {
+    std.simd.f32x4.fma(a, b, splat(c))
+}
+
+// Nonpositive arguments only. Reduce by the nearest multiple of ln(2),
+// then evaluate exp on [-ln(2)/2, ln(2)/2] and restore the exponent.
+@inline(always)
+priv fn exp4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let x = std.simd.f32x4.max(v, splat(-87.0))
+    let rounded = madd(x, splat(1.44269504089), 12582912.0)
+    let n = std.simd.f32x4.sub(rounded, splat(12582912.0))
+    let hi = std.simd.f32x4.fma(n, splat(-0.693145751953125), x)
+    let r = std.simd.f32x4.fma(n, splat(-0.00000142860682031), hi)
+    let p = madd(r, splat(0.001388888889), 0.008333333333)
+    p = madd(r, p, 0.041666666667)
+    p = madd(r, p, 0.166666666667)
+    p = madd(r, p, 0.5)
+    p = madd(r, p, 1.0)
+    p = madd(r, p, 1.0)
+    let bits = std.simd.f32x4.to_u32(std.simd.f32x4.add(n, splat(127.0)))
+    let pow = std.simd.f32x4.from_array([
+        std.f32.from_bits(std.simd.u32x4.lane(bits, 0) << 23),
+        std.f32.from_bits(std.simd.u32x4.lane(bits, 1) << 23),
+        std.f32.from_bits(std.simd.u32x4.lane(bits, 2) << 23),
+        std.f32.from_bits(std.simd.u32x4.lane(bits, 3) << 23),
+    ])
+    std.simd.f32x4.mul(p, pow)
+}

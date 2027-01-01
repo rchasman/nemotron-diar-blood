@@ -1,8 +1,8 @@
 namespace diar
 
 priv struct Tensor { dtype: str, shape: Vec<u64>, start: u64, end: u64 }
-priv struct Model { bytes: Vec<u8>, tensors: Map<str, Tensor> }
-priv struct Invalid { reason: str }
+pub struct Model { priv bytes: Vec<u8>, priv tensors: Map<str, Tensor> }
+pub struct Invalid { reason: str }
 
 priv fn directory(src: [u8], base: u64, size: u64) -> Map<str, Tensor> fails { Invalid, std.json.Bad, std.Malformed } {
     let cursor = std.json.Cursor.new(src)

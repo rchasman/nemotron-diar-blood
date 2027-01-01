@@ -67,7 +67,7 @@ priv fn render(o: Options, move turns: Vec<Turn>) -> str {
     text
 }
 
-priv fn load(path: str) -> Model needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+pub fn load(path: str) -> Model needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
     let bytes = std.sys.Fs.read_regular_bounded(path, 110000000)?
     parse(std.bytes.Bytes.into_vec(move bytes))?
 }

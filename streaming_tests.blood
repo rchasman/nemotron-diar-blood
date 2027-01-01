@@ -1,0 +1,113 @@
+namespace diar
+
+test "stream rejects a bad push atomically and seals on finish" {
+    provide { std.tasks.PoolTasks } {
+        let m = parse(fixture("{}"))?
+        let s = streaming_new(m)
+        assert push_pcm(mut s, [0.25])?.is_empty()
+        for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+            assert (try push_pcm(mut s, [0.5, bad])).is_err()
+            assert s.seen == 1 && s.pending.len() == 1 && s.pending[0] == 0.25
+        }
+        // Simulate the last sample of the final chunk without a 115 MB input.
+        s.emitted = 66*340
+        s.seen = 28799999
+        assert (try push_pcm(mut s, [0.0, 0.0])).is_err()
+        assert s.seen == 28799999 && s.pending.len() == 1
+        assert push_pcm(mut s, [0.0])?.is_empty() && s.seen == 28800000
+        s.emitted = 0
+        s.seen = 2
+        assert finish(mut s)?.is_empty()
+        assert (try finish(mut s)).is_err()
+        assert (try push_pcm(mut s, [])).is_err()
+    }
+}
+
+test "stream readiness includes the final 40 samples of right context" {
+    assert ready_at(0) == 486440 && ready_at(340) == 921640
+    provide { std.tasks.PoolTasks } {
+        let m = parse(fixture("{}"))?
+        let s = streaming_new(m)
+        let pcm = Vec.filled<f32>(486439, 0.0)
+        assert push_pcm(mut s, pcm)?.is_empty()
+        // The first projection lookup must happen on this sample, not before.
+        let .Err(e) = try push_pcm(mut s, [0.0]) else { assert false; return }
+        assert e.reason == "missing model.audio_tower.embedder.projection.weight"
+        assert (try push_pcm(mut s, [0.0])).is_err() && s.finished
+    }
+}
+
+test "stream mel retains left context and appends exactly one zero row" {
+    let pcm = Vec.filled<f32>(3200, 0.0)
+    for j in 0..pcm.len() { pcm[j] = (j%31).to_f32()/31.0 }
+    for valid in [0u64, 1, 7, 8, 9] {
+        let tail = mel(pcm[0..valid*160], 0, valid, true)
+        assert tail.len() == (valid+1)*128
+        for j in valid*128..tail.len() { assert tail[j].to_bits() == 0 }
+    }
+    let whole = mel(pcm, 0, 20, true)
+    let first = mel(pcm[0..1320], 0, 8, false)
+    let rest = mel(pcm[1079..pcm.len()], 201, 12, true)
+    assert first.len() + rest.len() == whole.len()
+    for i in 0..first.len() { assert whole[i].to_bits() == first[i].to_bits() }
+    for i in 0..rest.len() { assert whole[first.len()+i].to_bits() == rest[i].to_bits() }
+}
+
+@timeout(ms: 180000)
+test "stream preserves PCM bits across splits and matches batch probabilities with NEMOTRON_TEST_DATA" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sizes = [1u64, 159, 160, 161, 2560, 16000, 160000]
+        let .Some(dir) = std.sys.Env.var("NEMOTRON_TEST_DATA") else {
+            // Without downloaded weights, exercise the real input path right
+            // up to (but not including) the first projection lookup.
+            let m = parse(fixture("{}"))?
+            let pcm = Vec.filled<f32>(486439, 0.0)
+            for i in 0..pcm.len() { pcm[i] = (i%257).to_f32()/257.0 }
+            for size in sizes {
+                let s = streaming_new(m)
+                let offset = 0u64
+                while offset < pcm.len() {
+                    let end = std.num.min(offset+size, pcm.len())
+                    assert push_pcm(mut s, pcm[offset..end])?.is_empty()
+                    offset = end
+                }
+                assert s.pending.len() == pcm.len()
+                for i in 0..pcm.len() { assert s.pending[i].to_bits() == pcm[i].to_bits() }
+            }
+            return
+        }
+        let m = load("$dir/nemotron-w4g32.bin")?
+        let gold = load("$dir/golden-multistep-w4g32.bin")?
+        let pcm = floats(gold, "wave", [1040000])?
+        let trace = Trace { enabled: false, values: Map.new<str, Vec<f32>>() }
+        let expected = infer(m, pcm, mut trace)?
+        assert expected.len() == 52000
+        for size in sizes {
+            let s = streaming_new(m)
+            let actual = Vec.new<f32>()
+            let offset = 0u64
+            while offset < pcm.len() {
+                let end = std.num.min(offset+size, pcm.len())
+                let part = push_pcm(mut s, pcm[offset..end])?
+                append(mut actual, part)
+                let chunks = if end < 486440 { 0u64 } else if end < 921640 { 1u64 } else { 2u64 }
+                assert actual.len() == chunks*340*64
+                offset = end
+            }
+            append(mut actual, finish(mut s)?)
+            assert actual.len() == expected.len()
+            for i in 0..actual.len() { assert actual[i].to_bits() == expected[i].to_bits() }
+        }
+        for valid in [0u64, 1, 7, 8, 9, 2720, 3039, 3040] {
+            let end = valid*160
+            let reference = infer(m, pcm[0..end], mut trace)?
+            let s = streaming_new(m)
+            let mid = end/2
+            assert push_pcm(mut s, pcm[0..mid])?.is_empty()
+            assert push_pcm(mut s, pcm[mid..end])?.is_empty()
+            let tail = finish(mut s)?
+            assert tail.len() == valid*8 && tail.len() == reference.len()
+            for i in 0..tail.len() { assert tail[i].to_bits() == reference[i].to_bits() }
+        }
+    }
+}

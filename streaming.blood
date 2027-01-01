@@ -1,0 +1,112 @@
+namespace diar
+
+priv const RIGHT: u64 = 40
+priv const HOP: u64 = 1280
+
+pub struct StreamingDiarizer {
+    priv model: view Model,
+    priv seen: u64 = 0,
+    priv emitted: u64 = 0,
+    priv pending: Vec<f32>,
+    priv context: Vec<f32>,
+    priv history: History,
+    priv work: Workspace,
+    priv trace: Trace,
+    priv finished: bool = false,
+}
+
+pub fn streaming_new(m: Model) -> StreamingDiarizer {
+    StreamingDiarizer {
+        model: m, pending: [], context: [], work: workspace(),
+        history: History { embeds: [], stored: [], compressed: false },
+        trace: Trace { enabled: false, values: Map.new<str, Vec<f32>>() },
+    }
+}
+
+// A centered window at mel frame t ends just before 160*t + 200.
+priv fn ready_at(start: u64) -> u64 { (start+STEP+RIGHT)*HOP - 160 + 200 }
+
+priv fn project(mut s: StreamingDiarizer, final: bool) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    let prefix = if s.emitted == 0 { 0u64 } else { 201u64 }
+    let valid = (s.pending.len()-prefix)/160
+    let features = mel(s.pending, prefix, valid, final)
+    observe(mut s.trace, "mel", features)
+    while features.len() % 1024 != 0 { features.push(0.0) }
+    let fresh = linear(s.model, "model.audio_tower.embedder.projection", features, 1024, 512, false)?
+    let embeds = std.mem.take(mut s.context)
+    append(mut embeds, fresh)
+    if !final {
+        let center = prefix+valid*160
+        s.pending = s.pending[center-201..s.pending.len()].to_vec()
+        append(mut s.context, embeds[STEP*512..embeds.len()])
+    }
+    embeds
+}
+
+priv fn score(mut s: StreamingDiarizer, embeds: [f32], more: bool, mut result: Vec<f32>) needs { std.tasks.Tasks } fails { Invalid } {
+    let cached = s.history.embeds.len()/512
+    let count = std.num.min(STEP, embeds.len()/512)
+    let inputs = s.history.embeds.clone()
+    append(mut inputs, embeds)
+    let keys = cached + std.num.min(embeds.len()/512, (s.seen/160+7)/8-s.emitted)
+    let rope = angles(inputs.len()/512)
+    let x = norm(s.model, "model.audio_tower.input_layer_norm", inputs)?
+    for i in 0..31 {
+        block(s.model, "model.audio_tower.layers.$i", mut x, rope, keys, mut s.work)?
+        if i == 0 || i == 15 || i == 30 { observe(mut s.trace, "layer_${i}_out", x) }
+    }
+    let probs = head(s.model, norm(s.model, "model.audio_tower.layer_norm", x)?)?
+    append(mut result, probs[cached*64..(cached+count)*64])
+    if more { update(mut s.history, inputs, probs, keys, count, floats(s.model, "silence_embeds", [512])?) }
+    s.emitted = s.emitted + count
+}
+
+pub fn push_pcm(mut s: StreamingDiarizer, samples: [f32]) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    if s.finished { fail Invalid { reason: "stream already finished" } }
+    if samples.len() > 28800000-s.seen { fail Invalid { reason: "audio exceeds 30 minutes" } }
+    for x in samples { if !x.is_finite() { fail Invalid { reason: "non-finite audio" } } }
+    // A model error after processing starts invalidates partial history.
+    errdefer { s.finished = true }
+    let result = Vec.new<f32>()
+    let offset = 0u64
+    while offset < samples.len() {
+        let ready = ready_at(s.emitted)
+        let take = std.num.min(samples.len()-offset, ready-s.seen)
+        append(mut s.pending, samples[offset..offset+take])
+        offset = offset + take
+        s.seen = s.seen + take
+        if s.seen == ready {
+            let embeds = project(mut s, false)?
+            score(mut s, embeds, true, mut result)?
+        }
+    }
+    result
+}
+
+pub fn finish(mut s: StreamingDiarizer) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    if s.finished { fail Invalid { reason: "stream already finished" } }
+    s.finished = true
+    let valid = s.seen/160
+    if valid == 0 { return [] }
+    let remaining = valid*8 - s.emitted*64
+    let embeds = project(mut s, true)?
+    let result = Vec.new<f32>()
+    let frames = embeds.len()/512
+    let start = 0u64
+    while start < frames {
+        let right = std.num.min(start+STEP+RIGHT, frames)
+        score(mut s, embeds[start*512..right*512], start+STEP < frames, mut result)?
+        start = start + STEP
+    }
+    result.truncate(remaining)
+    result
+}
+
+priv fn infer(m: Model, samples: [f32], mut trace: Trace) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    let s = streaming_new(m)
+    s.trace.enabled = trace.enabled
+    let result = push_pcm(mut s, samples)?
+    append(mut result, finish(mut s)?)
+    trace = move s.trace
+    result
+}
