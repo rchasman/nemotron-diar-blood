@@ -1,0 +1,95 @@
+namespace diar
+
+// Multiply X by W-transpose. Each task owns four output rows. A tile
+// reuses eight vector loads for sixteen independent four-lane FMAs.
+priv fn gemm(x: [f32], w: [f32], k: u64, n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let y = Vec.filled<f32>(x.len() / k * n, 0.0)
+    std.tasks.par_for_chunks_mut(mut y, n * 4) { block, mut dst =>
+        rows(x[block * 4 * k..x.len()], w, k, n, mut dst)
+    }
+    y
+}
+
+@overflow(wrap)
+priv fn rows(x: [f32], w: [f32], k: u64, n: u64, mut y: [f32]) {
+    let col = 0u64
+    while y.len() == 4 * n && col + 4 <= n {
+        let z = std.simd.f32x4.splat(0.0)
+        let c00 = z
+        let c01 = z
+        let c02 = z
+        let c03 = z
+        let c10 = z
+        let c11 = z
+        let c12 = z
+        let c13 = z
+        let c20 = z
+        let c21 = z
+        let c22 = z
+        let c23 = z
+        let c30 = z
+        let c31 = z
+        let c32 = z
+        let c33 = z
+        let p = 0u64
+        while p + 4 <= k {
+            let x0 = std.simd.f32x4.load_slice(x, 0 * k + p)
+            let x1 = std.simd.f32x4.load_slice(x, 1 * k + p)
+            let x2 = std.simd.f32x4.load_slice(x, 2 * k + p)
+            let x3 = std.simd.f32x4.load_slice(x, 3 * k + p)
+            let w0 = std.simd.f32x4.load_slice(w, (col + 0) * k + p)
+            let w1 = std.simd.f32x4.load_slice(w, (col + 1) * k + p)
+            let w2 = std.simd.f32x4.load_slice(w, (col + 2) * k + p)
+            let w3 = std.simd.f32x4.load_slice(w, (col + 3) * k + p)
+            c00 = std.simd.f32x4.fma(x0, w0, c00)
+            c01 = std.simd.f32x4.fma(x0, w1, c01)
+            c02 = std.simd.f32x4.fma(x0, w2, c02)
+            c03 = std.simd.f32x4.fma(x0, w3, c03)
+            c10 = std.simd.f32x4.fma(x1, w0, c10)
+            c11 = std.simd.f32x4.fma(x1, w1, c11)
+            c12 = std.simd.f32x4.fma(x1, w2, c12)
+            c13 = std.simd.f32x4.fma(x1, w3, c13)
+            c20 = std.simd.f32x4.fma(x2, w0, c20)
+            c21 = std.simd.f32x4.fma(x2, w1, c21)
+            c22 = std.simd.f32x4.fma(x2, w2, c22)
+            c23 = std.simd.f32x4.fma(x2, w3, c23)
+            c30 = std.simd.f32x4.fma(x3, w0, c30)
+            c31 = std.simd.f32x4.fma(x3, w1, c31)
+            c32 = std.simd.f32x4.fma(x3, w2, c32)
+            c33 = std.simd.f32x4.fma(x3, w3, c33)
+            p = p + 4
+        }
+        y[0 * n + col + 0] = std.simd.f32x4.reduce_add(c00)
+        y[0 * n + col + 1] = std.simd.f32x4.reduce_add(c01)
+        y[0 * n + col + 2] = std.simd.f32x4.reduce_add(c02)
+        y[0 * n + col + 3] = std.simd.f32x4.reduce_add(c03)
+        y[1 * n + col + 0] = std.simd.f32x4.reduce_add(c10)
+        y[1 * n + col + 1] = std.simd.f32x4.reduce_add(c11)
+        y[1 * n + col + 2] = std.simd.f32x4.reduce_add(c12)
+        y[1 * n + col + 3] = std.simd.f32x4.reduce_add(c13)
+        y[2 * n + col + 0] = std.simd.f32x4.reduce_add(c20)
+        y[2 * n + col + 1] = std.simd.f32x4.reduce_add(c21)
+        y[2 * n + col + 2] = std.simd.f32x4.reduce_add(c22)
+        y[2 * n + col + 3] = std.simd.f32x4.reduce_add(c23)
+        y[3 * n + col + 0] = std.simd.f32x4.reduce_add(c30)
+        y[3 * n + col + 1] = std.simd.f32x4.reduce_add(c31)
+        y[3 * n + col + 2] = std.simd.f32x4.reduce_add(c32)
+        y[3 * n + col + 3] = std.simd.f32x4.reduce_add(c33)
+        while p < k {
+            for i in 0..4 {
+                for j in col..col + 4 {
+                    y[i*n+j] = y[i*n+j] + x[i*k+p] * w[j*k+p]
+                }
+            }
+            p = p + 1
+        }
+        col = col + 4
+    }
+    for i in 0..y.len() / n {
+        for j in col..n {
+            let sum = 0.0f32
+            for p in 0..k { sum = sum + x[i*k+p] * w[j*k+p] }
+            y[i*n+j] = sum
+        }
+    }
+}

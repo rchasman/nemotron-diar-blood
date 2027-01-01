@@ -1,0 +1,91 @@
+namespace diar
+
+priv const CACHE: u64 = 264
+priv const FIFO: u64 = 40
+priv const STEP: u64 = 340
+priv const LN2: f32 = 0.6931471805599453
+
+// Break ties by source index, even if the underlying sort is unstable.
+priv fn rank(mut ids: Vec<u64>, scores: [f32]) {
+    ids.sort_by { a, b =>
+        if scores[a] > scores[b] { .Less } else if scores[a] < scores[b] { .Greater } else { a.cmp(b) }
+    }
+}
+
+priv fn select(probs: [f32]) -> Vec<u64> {
+    let n = probs.len()/8
+    let scores = Vec.filled<f32>((n+1)*8, std.f32.NEG_INFINITY)
+    let complement = Vec.filled<f32>(8, 0.0)
+    for i in 0..n {
+        let sum = 0.0f32
+        for s in 0..8 {
+            complement[s] = (1.0 - probs[i*8+s]).max(0.25).ln()
+            sum = sum + complement[s]
+        }
+        for s in 0..8 {
+            let p = probs[i*8+s]
+            if p > 0.5 { scores[s*(n+1)+i] = p.ln() - complement[s] + sum + LN2 }
+        }
+    }
+    for s in 0..8 {
+        let base = s*(n+1)
+        let positive = 0u64
+        for i in base..base+n { if scores[i] > 0.0 { positive = positive + 1 } }
+        let order = Vec.new<u64>()
+        for i in 0..n {
+            let j = base+i
+            if positive >= 16 && scores[j] <= 0.0 { scores[j] = std.f32.NEG_INFINITY }
+            if i >= CACHE { scores[j] = scores[j] + 0.05 }
+            order.push(j)
+        }
+        rank(mut order, scores)
+        for i in 0..24 { scores[order[i]] = scores[order[i]] + 2.0*LN2 }
+        for i in 0..48 { scores[order[i]] = scores[order[i]] + LN2 }
+        scores[base+n] = std.f32.INFINITY
+    }
+    let ids = Vec.with_capacity<u64>(CACHE)
+    for i in 0..scores.len() { if scores[i] != std.f32.NEG_INFINITY { ids.push(i) } }
+    rank(mut ids, scores)
+    if ids.len() > CACHE { ids.truncate(CACHE) }
+    ids.sort()
+    for i in 0..ids.len() { ids[i] = ids[i] % (n+1) }
+    for i in ids.len()..CACHE { ids.push(n) }
+    ids
+}
+
+// Stored rows precede the FIFO. Only pre-encoder embeddings enter history.
+priv struct History { embeds: Vec<f32>, stored: Vec<f32>, compressed: bool }
+
+priv fn append(mut dst: Vec<f32>, src: [f32]) {
+    for x in src { dst.push(x) }
+}
+
+priv fn update(mut h: History, inputs: [f32], probs: [f32], valid: u64, scored: u64, silence: [f32]) {
+    let n = h.embeds.len()/512 + scored
+    let fifo = n - h.stored.len()/8
+    h.embeds.clear()
+    if fifo <= FIFO { append(mut h.embeds, inputs[0..n*512]); return }
+    let count = h.stored.len()/8 + std.num.min(fifo, std.num.max(300, fifo-FIFO))
+    if !h.compressed { h.stored.clear() }
+    for i in h.stored.len()/8..count {
+        for s in 0..8 {
+            let sum = 0.0f32
+            if i < valid { for t in 0..8 { sum = sum + probs[i*64+t*8+s] } }
+            h.stored.push(sum/8.0)
+        }
+    }
+    if count > CACHE {
+        let kept = Vec.filled<f32>(CACHE*8, 0.0)
+        let ids = select(h.stored)
+        for j in 0..CACHE {
+            let i = ids[j]
+            if i == count { append(mut h.embeds, silence) } else {
+                append(mut h.embeds, inputs[i*512..i*512+512])
+                for s in 0..8 { kept[j*8+s] = h.stored[i*8+s] }
+            }
+        }
+        h.stored = move kept
+        h.compressed = true
+    } else { append(mut h.embeds, inputs[0..count*512]) }
+    append(mut h.embeds, inputs[count*512..n*512])
+}

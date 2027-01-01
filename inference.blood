@@ -1,0 +1,57 @@
+namespace diar
+
+priv fn add(mut x: [f32], y: [f32]) {
+    for i in 0..x.len() { x[i] = x[i] + y[i] }
+}
+
+priv fn block(m: Model, name: str, mut x: [f32], rope: [(f32, f32)], keys: u64, mut scratch: [f32]) needs { std.tasks.Tasks } fails { Invalid } {
+    let y = norm(m, "${name}.layer_norm1", x)?
+    let q = quant(m, "${name}.self_attn.q_proj", y, 512, 512, false, mut scratch)?
+    let k = quant(m, "${name}.self_attn.k_proj", y, 512, 512, false, mut scratch)?
+    let v = quant(m, "${name}.self_attn.v_proj", y, 512, 512, false, mut scratch)?
+    let a = attention(q, k, v, rope, keys)
+    add(mut x, quant(m, "${name}.self_attn.o_proj", a, 512, 512, true, mut scratch)?)
+    let z = norm(m, "${name}.layer_norm2", x)?
+    let ff = quant(m, "${name}.mlp.fc1", z, 512, 2048, true, mut scratch)?
+    std.tasks.par_for_chunks_mut(mut ff, 8192) { _, mut part =>
+        for i in 0..part.len() { part[i] = gelu(part[i]) }
+    }
+    add(mut x, quant(m, "${name}.mlp.fc2", ff, 2048, 512, true, mut scratch)?)
+}
+
+priv fn infer(m: Model, samples: [f32], mut trace: Trace) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    if samples.len() > 28800000 { fail Invalid { reason: "audio exceeds 30 minutes" } }
+    for x in samples { if !x.is_finite() { fail Invalid { reason: "non-finite audio" } } }
+    let valid = samples.len()/160
+    if valid == 0 { return [] }
+    let features = mel(samples)
+    observe(mut trace, "mel", features)
+    while features.len() % 1024 != 0 { features.push(0.0) }
+    let embeds = linear(m, "model.audio_tower.embedder.projection", features, 1024, 512, false)?
+    let silence = floats(m, "silence_embeds", [512])?
+    let history = History { embeds: [], stored: [], compressed: false }
+    let result = Vec.with_capacity<f32>(embeds.len()/8)
+    let frames = embeds.len()/512
+    let scratch = Vec.filled<f32>(2048*512, 0.0)
+    let start = 0u64
+    while start < frames {
+        let end = std.num.min(start+STEP, frames)
+        let right = std.num.min(end+FIFO, frames)
+        let cached = history.embeds.len()/512
+        let inputs = history.embeds.clone()
+        append(mut inputs, embeds[start*512..right*512])
+        let keys = cached + std.num.min(right, (valid+7)/8) - start
+        let rope = angles(inputs.len()/512)
+        let x = norm(m, "model.audio_tower.input_layer_norm", inputs)?
+        for i in 0..31 {
+            block(m, "model.audio_tower.layers.$i", mut x, rope, keys, mut scratch)?
+            if i == 0 || i == 15 || i == 30 { observe(mut trace, "layer_${i}_out", x) }
+        }
+        let probs = head(m, norm(m, "model.audio_tower.layer_norm", x)?)?
+        append(mut result, probs[cached*64..(cached+end-start)*64])
+        if end < frames { update(mut history, inputs, probs, keys, end-start, silence) }
+        start = end
+    }
+    result.truncate(valid*8)
+    result
+}

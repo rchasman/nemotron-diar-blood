@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/diar
+
+/target/
+*.bin
+*.wav
+.DS_Store

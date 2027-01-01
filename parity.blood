@@ -1,0 +1,42 @@
+namespace diar
+
+priv struct Trace { enabled: bool, values: Map<str, Vec<f32>> }
+
+priv fn observe(mut trace: Trace, name: str, actual: [f32]) {
+    if trace.enabled { trace.values.insert(name.clone(), actual.to_vec()) }
+}
+
+priv fn max_error(actual: [f32], expected: [f32]) -> f32 fails { Invalid } {
+    let worst = 0.0f32
+    for i in 0..actual.len() {
+        if !actual[i].is_finite() { fail Invalid { reason: "non-finite prediction" } }
+        worst = worst.max((actual[i]-expected[i]).abs())
+    }
+    worst
+}
+
+priv fn parity(m: Model, gold: Model) needs { std.tasks.Tasks, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let long = !gold.tensors.contains("mel")
+    let frames = if long { 6500u64 } else { 200u64 }
+    let wave = floats(gold, "wave", [frames*160])?
+    let trace = Trace { enabled: !long, values: Map.new<str, Vec<f32>>() }
+    let probs = infer(m, wave, mut trace)?
+    if !long {
+        for name in ["mel", "layer_0_out", "layer_15_out", "layer_30_out"] {
+            let .Some(actual) = trace.values.get_view(name) else { fail Invalid { reason: "missing trace $name" } }
+            let expected = if name == "mel" { floats(gold, name, [1, 201, 128])? } else { floats(gold, name, [1, 26, 512])? }
+            if expected.len() != actual.len() { fail Invalid { reason: "bad $name length" } }
+            let error = max_error(actual.view_of(), expected)?
+            std.sys.Stdio.write_out("$name max abs $error\n")?
+            let limit = if name == "mel" { 0.0005f32 } else if name == "layer_30_out" { 0.005f32 } else { 0.001f32 }
+            if error > limit { fail Invalid { reason: "$name max abs $error exceeds $limit" } }
+        }
+    }
+    let expected = floats(gold, "probs", [if long { frames } else { frames+1 }, 8])?
+    if probs.len() != frames*8 { fail Invalid { reason: "wrong prediction length" } }
+    let misses = 0u64
+    for i in 0..probs.len() { if (probs[i] > 0.5) != (expected[i] > 0.5) { misses = misses + 1 } }
+    let error = max_error(probs, expected)?
+    std.sys.Stdio.write_out("$misses/${probs.len()} mismatches, probability max abs $error\n")?
+    if misses != 0 || error >= 0.0001 { fail Invalid { reason: "parity check failed" } }
+}

@@ -1,0 +1,77 @@
+namespace diar
+
+priv fn wav(b: [u8]) -> Vec<f32> fails { Invalid } {
+    if b.len() < 12 || !std.bytes.starts_with(b, "RIFF") || !std.bytes.starts_with(b[8..12], "WAVE") {
+        fail Invalid { reason: "not a RIFF/WAVE file" }
+    }
+    let end = std.bytes.load_u32_le(b, 4).to_u64() + 8
+    if end > b.len() || end < 12 { fail Invalid { reason: "invalid RIFF size" } }
+    let width = 0u64
+    let start = 0u64
+    let size = 0u64
+    let pos = 12u64
+    while pos < end {
+        if end-pos < 8 { fail Invalid { reason: "truncated WAV chunk header" } }
+        let tag = b[pos..pos+4]
+        let len = std.bytes.load_u32_le(b, pos+4).to_u64()
+        pos = pos + 8
+        if len + len%2 > end-pos { fail Invalid { reason: "truncated WAV chunk" } }
+        if std.bytes.starts_with(tag, "fmt ") {
+            if width != 0 || len < 16 { fail Invalid { reason: "bad WAV format chunk" } }
+            let code = std.bytes.load_u16_le(b, pos)
+            let bits = std.bytes.load_u16_le(b, pos+14)
+            if !((code == 1 && bits == 16) || (code == 3 && bits == 32)) {
+                fail Invalid { reason: "expected PCM16 or IEEE float32 WAV" }
+            }
+            width = bits.to_u64()/8
+            if std.bytes.load_u16_le(b, pos+2) != 1 || std.bytes.load_u32_le(b, pos+4) != 16000 ||
+               std.bytes.load_u16_le(b, pos+12).to_u64() != width || std.bytes.load_u32_le(b, pos+8).to_u64() != 16000*width {
+                fail Invalid { reason: "expected 16 kHz mono WAV" }
+            }
+        } else if std.bytes.starts_with(tag, "data") {
+            if start != 0 { fail Invalid { reason: "duplicate data chunk" } }
+            start = pos
+            size = len
+        }
+        pos = pos + len + len%2
+    }
+    if width == 0 || start == 0 || size%width != 0 || size/width > 28800000 {
+        fail Invalid { reason: "missing or invalid WAV data, maximum 30 minutes" }
+    }
+    let samples = Vec.with_capacity<f32>(size/width)
+    for i in 0..size/width {
+        let at = start + i*width
+        let x = if width == 2 { std.bytes.load_i16_le(b, at).to_f32() / 32768.0 }
+                else { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+        if !x.is_finite() { fail Invalid { reason: "non-finite WAV sample" } }
+        samples.push(x)
+    }
+    samples
+}
+
+@derive(Copy, std.Json)
+priv struct Turn { speaker: u64, start_ms: u64, end_ms: u64 }
+
+priv fn smooth(p: [f32], threshold: f32, gap: u64, minimum: u64) -> Vec<Turn> {
+    let turns = Vec.new<Turn>()
+    for s in 0..8 {
+        let start = 0u64
+        let end = 0u64
+        for t in 0..p.len()/8 {
+            if p[t*8+s] > threshold {
+                if end == 0 || t*10-end > gap {
+                    if end != 0 && end-start >= minimum { turns.push(Turn { speaker: s, start_ms: start, end_ms: end }) }
+                    start = t*10
+                }
+                end = t*10+10
+            }
+        }
+        if end != 0 && end-start >= minimum { turns.push(Turn { speaker: s, start_ms: start, end_ms: end }) }
+    }
+    turns.sort_by { a, b =>
+        if a.start_ms != b.start_ms { a.start_ms.cmp(b.start_ms) }
+        else if a.end_ms != b.end_ms { a.end_ms.cmp(b.end_ms) }
+        else { a.speaker.cmp(b.speaker) }
+    }
+    turns
+}

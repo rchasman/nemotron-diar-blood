@@ -1,0 +1,115 @@
+namespace diar
+
+priv fn affine(m: Model, name: str, x: [f32], w: [f32], k: u64, n: u64, bias: bool) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    let y = gemm(x, w, k, n)
+    if bias {
+        let b = floats(m, "${name}.bias", [n])?
+        for row in 0..y.len()/n {
+            for j in 0..n { y[row*n+j] = y[row*n+j] + b[j] }
+        }
+    }
+    y
+}
+
+priv fn linear(m: Model, name: str, x: [f32], k: u64, n: u64, bias: bool) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    let w = floats(m, "${name}.weight", [n, k])?
+    affine(m, name, x, w, k, n, bias)?
+}
+
+priv fn quant(m: Model, name: str, x: [f32], k: u64, n: u64, bias: bool, mut scratch: [f32]) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    let t = tensor(m, "${name}.weight")?
+    let bytes = m.bytes[t.start..t.end]
+    if t.dtype == "|i1" && t.shape == [n, k] {
+        let scales = floats(m, "${name}.scale", [n])?
+        for row in 0..n {
+            let s = scales[row]
+            for j in row*k..(row+1)*k {
+                let q = bytes[j].to_f32()
+                scratch[j] = (if q < 128.0 { q } else { q - 256.0 }) * s
+            }
+        }
+    } else if t.dtype == "|u1" && t.shape == [n, k/2] {
+        let scales = floats(m, "${name}.scale", [n, k/32])?
+        for i in 0..scales.len() {
+            unpack(bytes[i*16..i*16+16], scales[i], mut scratch[i*32..i*32+32])
+        }
+    } else { fail Invalid { reason: "invalid quantized $name" } }
+    affine(m, name, x, scratch[0..n*k], k, n, bias)?
+}
+
+priv fn norm(m: Model, name: str, x: [f32]) -> Vec<f32> fails { Invalid } {
+    let scale = floats(m, "${name}.weight", [512])?
+    let bias = floats(m, "${name}.bias", [512])?
+    let y = Vec.filled<f32>(x.len(), 0.0)
+    for r in 0..x.len()/512 {
+        let base = r*512
+        let sum = 0.0f64
+        for j in base..base+512 { sum = sum + x[j].to_f64() }
+        let mean = sum / 512.0
+        let sq = 0.0f64
+        for j in base..base+512 {
+            let d = x[j].to_f64() - mean
+            sq = sq + d*d
+        }
+        let inv = (1.0 / (sq/512.0 + 0.00001).sqrt()).to_f32()
+        for j in 0..512 { y[base+j] = (x[base+j] - mean.to_f32()) * inv * scale[j] + bias[j] }
+    }
+    y
+}
+
+priv fn relu(mut x: [f32]) fails { Invalid } {
+    for i in 0..x.len() {
+        if !x[i].is_finite() { fail Invalid { reason: "non-finite activation" } }
+        x[i] = x[i].max(0.0)
+    }
+}
+
+priv fn head(m: Model, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } fails { Invalid } {
+    let proj = linear(m, "model.proj", x, 512, 192, true)?
+    let patches = Vec.filled<f32>(proj.len()*3, 0.0)
+    for t in 0..proj.len()/192 {
+        for c in 0..192 {
+            for k in 0..3 {
+                if t+k > 0 && t+k <= proj.len()/192 {
+                    patches[t*576+c*3+k] = proj[(t+k-1)*192+c]
+                }
+            }
+        }
+    }
+    let w = floats(m, "model.upsampler.conv.weight", [1536, 192, 3])?
+    let up = affine(m, "model.upsampler.conv", patches, w, 576, 1536, true)?
+    relu(mut up)?
+    // The convolution channels are already in 8 x 192 pixel-shuffle order.
+    let dense = linear(m, "classifier.dense", up, 192, 192, true)?
+    relu(mut dense)?
+    let probs = linear(m, "classifier.out_proj", dense, 192, 8, true)?
+    for i in 0..probs.len() {
+        if !probs[i].is_finite() { fail Invalid { reason: "non-finite logits" } }
+        probs[i] = 1.0 / (1.0 + (-probs[i]).exp())
+    }
+    probs
+}
+
+// Cephes erf near zero, complemented rational form in the tails.
+priv fn poly(x: f64, coefficients: [f64]) -> f64 {
+    let result = 0.0f64
+    for c in coefficients { result = result * x + c }
+    result
+}
+
+priv fn gelu(x: f32) -> f32 {
+    let z = x.to_f64().abs() * 0.7071067811865476
+    let erf = if z < 1.0 {
+        let t = z*z
+        let p = poly(t, [9.604973739870516, 90.02601972038427, 2232.005345946843, 7003.325141128051, 55592.30130103949])
+        let q = poly(t, [1.0, 33.56171416475031, 521.3579497801527, 4594.323829709801, 22629.000061389095, 49267.39426086359])
+        z * p / q
+    } else if z > 6.0 { 1.0 } else {
+        let p = poly(z, [2.461969814735305e-10, 0.5641895648310689, 7.463210564422699, 48.63719709856814, 196.5208329560771,
+                         526.4451949954773, 934.5285271719576, 1027.5518868951572, 557.5353353693993])
+        let q = poly(z, [1.0, 13.228195115474499, 86.70721408859897, 354.9377788878199, 975.7085017432055,
+                         1823.9091668790973, 2246.3376081871097, 1656.6630919416135, 557.5353408177277])
+        1.0 - (-z*z).exp() * p / q
+    }
+    0.5 * x * (1.0 + erf.to_f32().copysign(x))
+}

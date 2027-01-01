@@ -1,0 +1,146 @@
+namespace diar
+
+priv fn fixture(dir: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("NEMOINT1")
+    b.push_u64_le(dir.len())
+    b.push_str(dir)
+    while b.len() < 128 { b.push_byte(0) }
+    let hash = std.crypto.sha256(b.view_of())
+    b.push_bytes(hash)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "sealed directory rejects overlap, out-of-bounds, bad alignment and digest" {
+    let b = fixture(r#"{"x":["|u1",[2],0]}"#)
+    let m = parse(b.clone())?
+    assert m.tensors.len() == 1
+    b[64] = 1
+    assert (try parse(move b)).is_err()
+    assert (try parse(fixture(r#"{"x":["|u1",[2],1]}"#))).is_err()
+    assert (try parse(fixture(r#"{"x":["|u1",[2],64]}"#))).is_err()
+    assert (try parse(fixture(r#"{"x":["|u1",[2],0],"y":["<f4",[1],0]}"#))).is_err()
+}
+
+test "packed W4 uses low nibble first and zero point eight" {
+    let dst = Vec.filled<f32>(32, 0.0)
+    let src = Vec.filled<u8>(16, 0x88)
+    src[0] = 0xf1
+    src[1] = 0x79
+    unpack(src, 0.5, mut dst)
+    assert dst[0] == -3.5 && dst[1] == 3.5 && dst[2] == 0.5 && dst[3] == -0.5 && dst[4] == 0.0
+}
+
+test "GEMM handles partial tiles on all three axes" {
+    provide { std.tasks.PoolTasks } {
+        let x = Vec.filled<f32>(35, 2.0)
+        let w = Vec.filled<f32>(42, 3.0)
+        x[34] = 5.0
+        w[41] = 7.0
+        let y = gemm(x, w, 7, 6)
+        assert y[0] == 42.0 && y[29] == 71.0 && y[5] == 50.0 && y[24] == 51.0
+    }
+}
+
+test "FFT resolves a quarter-rate tone and silent mel has a padded row" {
+    let re = Vec.filled<f32>(512, 0.0)
+    let im = Vec.filled<f32>(512, 0.0)
+    for i in 0..128 { re[4*i] = 1.0; re[4*i+2] = -1.0 }
+    fft(mut re, mut im, twiddles())
+    assert (re[128] - 256.0).abs() < 0.001 && re[127].abs() < 0.001
+    // A shifted impulse exercises the complex phase, not just the DC gain.
+    for i in 0..512 { re[i] = 0.0; im[i] = 0.0 }
+    re[1] = 1.0
+    fft(mut re, mut im, twiddles())
+    assert (re[64] - 0.70710678).abs() < 0.00001 && (im[64] + 0.70710678).abs() < 0.00001
+    let features = mel(Vec.filled<f32>(160, 0.0))
+    assert features.len() == 256 && (features[0] + 16.635532).abs() < 0.00001 && features[128] == 0.0
+}
+
+test "non-finite activations cannot disappear in ReLU" {
+    let x = Vec.filled<f32>(1, std.f32.NAN)
+    assert (try relu(mut x)).is_err()
+    x[0] = std.f32.NEG_INFINITY
+    assert (try relu(mut x)).is_err()
+}
+
+test "GELU uses the Gaussian CDF on shoulder and tail" {
+    assert (gelu(1.0) - 0.84134475).abs() < 0.000001
+    assert (gelu(-2.0) + 0.04550026).abs() < 0.000001
+}
+
+test "cache restores slot order, duplicate frames and silence sentinels" {
+    let pooled = Vec.filled<f32>(300*8, 0.0)
+    pooled[2*8+1] = 0.9
+    pooled[9*8] = 0.9
+    pooled[2*8] = 0.9
+    let ids = select(pooled)
+    assert ids.len() == 264 && ids[0] == 2 && ids[1] == 9 && ids[2] == 300
+    assert ids[3] == 2 && ids[4] == 300 && ids[263] == 300
+}
+
+test "masked keys do not affect padded queries" {
+    provide { std.tasks.PoolTasks } {
+        let q = Vec.filled<f32>(1024, 0.0)
+        let v = Vec.filled<f32>(1024, 3.0)
+        v[512] = 7.0
+        let out = attention(q, q, v, angles(2), 1)
+        assert out[0] == 3.0 && out[512] == 3.0 && out[1023] == 3.0
+    }
+}
+
+test "bridge 500 but not 510 ms before filtering, raw keeps isolated frames" {
+    let p = Vec.filled<f32>(113*8, 0.5)
+    p[7] = 0.51
+    p[51*8+7] = 0.51
+    for i in 103..113 { p[i*8+7] = 0.51 }
+    let turns = smooth(p, 0.5, 500, 60)
+    assert turns.len() == 2 && turns[0].speaker == 7 && turns[0].end_ms == 520 && turns[1].start_ms == 1030
+    let raw = smooth(p, 0.5, 0, 0)
+    assert raw.len() == 3 && raw[0].end_ms == 10
+}
+
+test "drop 50 ms, retain 60 ms and preserve overlapping speakers" {
+    let p = Vec.filled<f32>(80, 0.0)
+    for i in 0..10 {
+        if i < 5 { p[i*8] = 1.0 }
+        if i >= 4 { p[i*8+1] = 1.0 }
+        p[i*8+2] = 1.0
+        if i < 6 { p[i*8+3] = 1.0 }
+    }
+    let turns = smooth(p, 0.5, 500, 60)
+    assert turns.len() == 3 && turns[0].speaker == 3 && turns[1].speaker == 2 && turns[2].speaker == 1
+}
+
+test "PCM16 wave honors odd chunk padding and rejects stereo or truncation" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF"); b.push_u32_le(50); b.push_str("WAVEJUNK")
+    b.push_u32_le(1); b.push_u16_le(0)
+    b.push_str("fmt "); b.push_u32_le(16); b.push_u16_le(1); b.push_u16_le(1)
+    b.push_u32_le(16000); b.push_u32_le(32000); b.push_u16_le(2); b.push_u16_le(16)
+    b.push_str("data"); b.push_u32_le(4); b.push_u16_le(32768); b.push_u16_le(16384)
+    let wave = wav(b.view_of())?
+    assert wave.len() == 2 && wave[0] == -1.0 && wave[1] == 0.5
+    assert (try wav(b.view_of()[0..57])).is_err()
+    b.put_u16_le(32, 2)
+    assert (try wav(b.view_of())).is_err()
+}
+
+test "invalid audio fails before the first tensor lookup" {
+    provide { std.tasks.PoolTasks } {
+        let model = parse(fixture("{}"))?
+        let trace = Trace { enabled: false, values: Map.new<str, Vec<f32>>() }
+        for bad in [std.f32.NAN, std.f32.INFINITY] {
+            let outcome = try infer(model, [bad], mut trace)
+            let .Err(e) = outcome else { assert false; return }
+            assert e.reason == "non-finite audio"
+        }
+    }
+}
+
+test "sealed directory rejects unknown types, excess fields and overflow" {
+    assert (try parse(fixture(r#"{"a":["<f8",[1],0]}"#))).is_err()
+    assert (try parse(fixture(r#"{"a":["<f4",[1],0,5]}"#))).is_err()
+    assert (try parse(fixture(r#"{"a":["|u1",[18446744073709551615,2],0]}"#))).is_err()
+    assert (try parse(fixture(r#"{"a":["|u1",[2],18446744073709551552]}"#))).is_err()
+}

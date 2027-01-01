@@ -1,0 +1,97 @@
+namespace diar
+
+priv const USAGE: str = "nemotron-diar-blood --model <path.bin> <input.wav> [--format rttm|json] [--file-id <id>] [--threshold 0.5] [--bridge-gap-ms 500] [--min-turn-ms 60] [--raw]\nnemotron-diar-blood --model <path.bin> --parity <golden.bin>\n"
+
+priv struct Options {
+    model: str = "", input: str = "", golden: str = "", format: str = "rttm",
+    id: str = "audio", threshold: f32 = 0.5, gap: u64 = 500, minimum: u64 = 60,
+}
+
+priv fn options(args: [str]) -> Options fails { Invalid } {
+    let o = Options {}
+    let raw = false
+    let i = 0u64
+    while i < args.len() {
+        let key = args[i]
+        i = i + 1
+        if key == "--raw" { raw = true; continue }
+        if !key.starts_with("-") && o.input.is_empty() { o.input = key.clone(); continue }
+        if i == args.len() { fail Invalid { reason: "missing value for $key" } }
+        let value = args[i]
+        i = i + 1
+        match key {
+            "--model" => o.model = value.clone(),
+            "--parity" => o.golden = value.clone(),
+            "--format" => o.format = value.clone(),
+            "--file-id" => o.id = value.clone(),
+            "--threshold" => {
+                let .Ok(t) = try std.num.parse_f64(value) else { fail Invalid { reason: "bad threshold" } }
+                if !t.is_finite() || t < 0.0 || t > 1.0 { fail Invalid { reason: "threshold must be in [0,1]" } }
+                o.threshold = t.to_f32()
+            },
+            "--bridge-gap-ms" | "--min-turn-ms" => {
+                let ms = try { std.num.parse_u64(value)? } catch { _ => fail Invalid { reason: "bad milliseconds: $value" }, }
+                if key == "--bridge-gap-ms" { o.gap = ms } else { o.minimum = ms }
+            },
+            _ => fail Invalid { reason: "unexpected argument: $key" },
+        }
+    }
+    if o.model.is_empty() || o.input.is_empty() == o.golden.is_empty() { fail Invalid { reason: USAGE } }
+    if o.format != "json" && o.format != "rttm" { fail Invalid { reason: "expected json or rttm" } }
+    if o.id.is_empty() { fail Invalid { reason: "empty file ID" } }
+    for j in 0..o.id.len() { if o.id.byte(j) <= 32 { fail Invalid { reason: "file ID must be one token" } } }
+    if raw { o.gap = 0; o.minimum = 0 }
+    o
+}
+
+priv fn seconds(ms: u64) -> str {
+    let fraction = ms%1000
+    let zeros = if fraction < 10 { "00" } else if fraction < 100 { "0" } else { "" }
+    "${ms/1000}.${zeros}$fraction"
+}
+
+@derive(std.Json)
+priv struct Recording { file_id: str, turns: Vec<Turn> }
+
+priv fn render(o: Options, move turns: Vec<Turn>) -> str {
+    if o.format == "json" {
+        let record = Recording { file_id: o.id.clone(), turns }
+        return "${std.json.encode(record)}\n"
+    }
+    let text = ""
+    for turn in turns {
+        let start = seconds(turn.start_ms)
+        let duration = seconds(turn.end_ms-turn.start_ms)
+        text.push("SPEAKER ${o.id} 1 $start $duration <NA> <NA> speaker_${turn.speaker} <NA> <NA>\n")
+    }
+    text
+}
+
+priv fn load(path: str) -> Model needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 110000000)?
+    parse(std.bytes.Bytes.into_vec(move bytes))?
+}
+
+priv fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Invalid, std.sys.IoError } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { std.sys.Stdio.write_out(USAGE)?; return }
+    let o = options(args)?
+    let model = load(o.model)?
+    if !o.golden.is_empty() { parity(model, load(o.golden)?)?; return }
+    let samples = wav(std.sys.Fs.read_regular_bounded(o.input, 120000000)?.view_of())?
+    let trace = Trace { enabled: false, values: Map.new<str, Vec<f32>>() }
+    let p = infer(model, samples, mut trace)?
+    let turns = smooth(p, o.threshold, o.gap, o.minimum)
+    std.sys.Stdio.write_out(render(o, move turns))?
+}
+
+pub fn main() fails { std.sys.IoError, Invalid } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run(std.os.args())? } catch {
+            Invalid { reason } => {
+                std.sys.Stdio.eprintln(reason)
+                fail Invalid { reason }
+            },
+            _ => ?,
+        }
+    }
+}

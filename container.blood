@@ -1,0 +1,91 @@
+namespace diar
+
+priv struct Tensor { dtype: str, shape: Vec<u64>, start: u64, end: u64 }
+priv struct Model { bytes: Vec<u8>, tensors: Map<str, Tensor> }
+priv struct Invalid { reason: str }
+
+priv fn directory(src: [u8], base: u64, size: u64) -> Map<str, Tensor> fails { Invalid, std.json.Bad, std.Malformed } {
+    let cursor = std.json.Cursor.new(src)
+    let tensors = Map.new<str, Tensor>()
+    let ranges = Vec.new<(u64, u64)>()
+    while true {
+        let .Some(field) = cursor.next_field()? else { break }
+        let key = std.text.from_utf8_slice(field.key_raw)?
+        if tensors.contains(key) || key.contains("\\") { fail Invalid { reason: "bad tensor name: $key" } }
+        let entry = field.value
+        let dtype = entry.index(0)?.as_str()?
+        let shape = entry.index(1)?.decode<Vec<u64>>()?
+        let offset = entry.index(2)?.as_u64()?
+        for i in 0..3 { let _ = entry.next_elem()? }
+        if entry.next_elem()?.is_some() || offset % 64 != 0 || offset > size - base {
+            fail Invalid { reason: "bad directory entry: $key" }
+        }
+        let start = base + offset
+        let width: u64 = match dtype {
+            "<f4" => 4, "|u1" | "|i1" => 1,
+            _ => fail Invalid { reason: "unknown dtype: $dtype" },
+        }
+        for d in shape {
+            if d == 0 || width > (size - start) / d { fail Invalid { reason: "bad shape: $key" } }
+            width = width * d
+        }
+        if width > size - start { fail Invalid { reason: "truncated: $key" } }
+        let end = start + width
+        ranges.push((start, end))
+        tensors.insert(move key, Tensor { dtype, shape, start, end })
+    }
+    if !cursor.at_end() { fail Invalid { reason: "trailing JSON" } }
+    ranges.sort_by { a, b => a.0.cmp(b.0) }
+    let last = base
+    for r in ranges {
+        if r.0 < last { fail Invalid { reason: "overlapping tensors" } }
+        last = r.1
+    }
+    tensors
+}
+
+priv fn parse(move bytes: Vec<u8>) -> Model fails { Invalid } {
+    if bytes.len() < 48 || bytes.len() > 110000000 || std.bytes.load_u64_le(bytes, 0) != 0x31544e494f4d454e {
+        fail Invalid { reason: "bad NEMOINT1 header or file size" }
+    }
+    let size = bytes.len() - 32
+    let hash = std.crypto.sha256(bytes[0..size])
+    for i in 0..32 {
+        if hash[i] != bytes[size + i] { fail Invalid { reason: "SHA-256 mismatch" } }
+    }
+    let len = std.bytes.load_u64_le(bytes, 8)
+    if len > 1048576 || len + 16 > size { fail Invalid { reason: "bad directory size" } }
+    let base = (len + 79) / 64 * 64
+    if base > size { fail Invalid { reason: "missing payload" } }
+    let tensors = try { directory(bytes[16..16 + len], base, size)? } catch {
+        Invalid { reason } => fail Invalid { reason },
+        _ => fail Invalid { reason: "invalid tensor JSON" },
+    }
+    Model { bytes, tensors }
+}
+
+priv fn tensor(m: Model, name: str) -> Tensor fails { Invalid } {
+    let .Some(t) = m.tensors.get_cloned(name) else { fail Invalid { reason: "missing $name" } }
+    t
+}
+
+priv fn floats(m: Model, name: str, shape: [u64]) -> Vec<f32> fails { Invalid } {
+    let t = tensor(m, name)?
+    if t.dtype != "<f4" || t.shape.view_of() != shape { fail Invalid { reason: "wrong type or shape: $name" } }
+    let data = m.bytes.view_of()
+    let result = Vec.with_capacity<f32>((t.end - t.start) / 4)
+    for i in 0..(t.end - t.start) / 4 {
+        let x = std.f32.from_bits(std.bytes.load_u32_le(data, t.start + i * 4))
+        if !x.is_finite() { fail Invalid { reason: "non-finite $name" } }
+        result.push(x)
+    }
+    result
+}
+
+priv fn unpack(src: [u8], scale: f32, mut dst: [f32]) {
+    for i in 0..16 {
+        let b = src[i]
+        dst[i * 2] = ((b & 15).to_f32() - 8.0) * scale
+        dst[i * 2 + 1] = ((b >> 4).to_f32() - 8.0) * scale
+    }
+}
